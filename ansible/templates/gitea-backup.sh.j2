@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+exec 9>/run/lock/gitea-backup.lock
+flock -n 9 || exit 0
+
+tmpdir="$(mktemp -d /var/lib/gitea-backup/staging/run.XXXXXX)"
+app_stopped=0
+cleanup() {
+  local rc=$?
+  if [[ "$app_stopped" == 1 ]]; then
+    docker compose -f "{{ gitea_deploy_dir }}/compose.yml" start server || true
+  fi
+  rm -rf -- "$tmpdir"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+cd "{{ gitea_deploy_dir }}"
+docker compose -f compose.yml stop server
+app_stopped=1
+docker compose -f compose.yml exec -T db \
+  pg_dump -U "{{ gitea_postgres_user }}" -d "{{ gitea_postgres_db }}" -Fc \
+  > "$tmpdir/gitea-postgres.dump"
+
+set -a
+source /etc/gitea-restic.env
+set +a
+restic backup \
+  "{{ gitea_data_dir }}" \
+  "$tmpdir/gitea-postgres.dump" \
+  "{{ gitea_deploy_dir }}/compose.yml" \
+  "{{ gitea_deploy_dir }}/.env"
+restic forget \
+  --keep-daily {{ gitea_backup_keep_daily }} \
+  --keep-weekly {{ gitea_backup_keep_weekly }} \
+  --keep-monthly {{ gitea_backup_keep_monthly }} \
+  --prune

@@ -1,0 +1,296 @@
+---
+- name: Configure the dedicated Gitea VPS
+  hosts: gitea
+  become: true
+  vars_files:
+    - vars.yml
+    - vault.yml
+
+  tasks:
+    - name: Validate Gitea deployment inputs before changing the server
+      ansible.builtin.assert:
+        that:
+          - gitea_host == 'git.azguardstech.com'
+          - gitea_admin_email is defined
+          - gitea_admin_email | length > 0
+          - gitea_admin_email is not search('CHANGE_ME')
+          - vault_gitea_db_password is defined and vault_gitea_db_password | length >= 32
+          - vault_gitea_secret_key is defined and vault_gitea_secret_key | length >= 32
+          - vault_gitea_internal_token is defined and vault_gitea_internal_token | length >= 32
+        fail_msg: >-
+          Fill the Gitea contact and strong unique Gitea secrets in vars.yml
+          and encrypted vault.yml first.
+
+    - name: Validate off-site backup inputs when backups are enabled
+      ansible.builtin.assert:
+        that:
+          - gitea_backup_bucket is defined and gitea_backup_bucket | length > 0
+          - gitea_backup_bucket is not search('CHANGE_ME')
+          - vault_backup_aws_access_key_id is defined and vault_backup_aws_access_key_id | length > 0
+          - vault_backup_aws_secret_access_key is defined and vault_backup_aws_secret_access_key | length > 0
+          - vault_restic_password is defined and vault_restic_password | length >= 32
+        fail_msg: Configure the S3 bucket and backup credentials before enabling backups.
+      when: gitea_backup_enabled | bool
+
+    - name: Install Docker Compose, Apache and snapd
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-v2
+          - apache2
+          - snapd
+        state: present
+        update_cache: true
+
+    - name: Install Restic when off-site backups are enabled
+      ansible.builtin.apt:
+        name: restic
+        state: present
+      when: gitea_backup_enabled | bool
+
+    - name: Ensure Docker is enabled and running
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Ensure snapd socket is enabled and running
+      ansible.builtin.systemd:
+        name: snapd.socket
+        enabled: true
+        state: started
+
+    - name: Install current Certbot snap for hostname certificates
+      community.general.snap:
+        name: certbot
+        classic: true
+
+    - name: Add Certbot to the standard command path
+      ansible.builtin.file:
+        src: /snap/bin/certbot
+        dest: /usr/local/bin/certbot
+        state: link
+        force: true
+
+    - name: Ensure Certbot renewal timer is active
+      ansible.builtin.systemd:
+        name: snap.certbot.renew.timer
+        enabled: true
+        state: started
+
+    - name: Allow required inbound ports in UFW without changing its default policy
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: ["22", "80", "443"]
+
+    - name: Remove the unused Gitea SSH port rule from UFW
+      community.general.ufw:
+        rule: delete
+        port: "2222"
+        proto: tcp
+
+    - name: Enable Apache modules
+      community.general.apache2_module:
+        name: "{{ item }}"
+        state: present
+      loop: [proxy, proxy_http, headers, rewrite, ssl]
+      notify: Reload Apache
+
+    - name: Disable Apache default site
+      ansible.builtin.command: a2dissite 000-default
+      args:
+        removes: /etc/apache2/sites-enabled/000-default.conf
+      notify: Reload Apache
+
+    - name: Create deployment, data, backup and ACME webroot directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ gitea_deploy_dir }}", owner: root, group: root, mode: "0750" }
+        - { path: "{{ gitea_data_dir }}", owner: "1000", group: "1000", mode: "0750" }
+        - { path: /var/www/certbot/.well-known/acme-challenge, owner: root, group: root, mode: "0755" }
+        - { path: /var/lib/gitea-backup/staging, owner: root, group: root, mode: "0700" }
+      when: item.path != '/var/lib/gitea-backup/staging' or gitea_backup_enabled | bool
+
+    - name: Render Gitea Compose configuration
+      ansible.builtin.template:
+        src: docker-compose.yml.j2
+        dest: "{{ gitea_deploy_dir }}/compose.yml"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart Gitea stack
+
+    - name: Render private Gitea environment file
+      ansible.builtin.template:
+        src: gitea.env.j2
+        dest: "{{ gitea_deploy_dir }}/.env"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      notify: Restart Gitea stack
+
+    - name: Render private Restic environment file
+      ansible.builtin.template:
+        src: restic.env.j2
+        dest: /etc/gitea-restic.env
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      when: gitea_backup_enabled | bool
+
+    - name: Render backup script
+      ansible.builtin.template:
+        src: gitea-backup.sh.j2
+        dest: /usr/local/sbin/gitea-backup
+        owner: root
+        group: root
+        mode: "0700"
+      when: gitea_backup_enabled | bool
+
+    - name: Render backup systemd service
+      ansible.builtin.template:
+        src: gitea-backup.service.j2
+        dest: /etc/systemd/system/gitea-backup.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+      when: gitea_backup_enabled | bool
+
+    - name: Render backup systemd timer
+      ansible.builtin.template:
+        src: gitea-backup.timer.j2
+        dest: /etc/systemd/system/gitea-backup.timer
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+      when: gitea_backup_enabled | bool
+
+    - name: Render HTTP ACME challenge and redirect vhost
+      ansible.builtin.template:
+        src: apache-http.conf.j2
+        dest: /etc/apache2/sites-available/gitea-http.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload Apache
+
+    - name: Enable HTTP vhost
+      ansible.builtin.command: a2ensite gitea-http
+      args:
+        creates: /etc/apache2/sites-enabled/gitea-http.conf
+      notify: Reload Apache
+
+    - name: Start Gitea and PostgreSQL before certificate request
+      community.docker.docker_compose_v2:
+        project_src: "{{ gitea_deploy_dir }}"
+        files: [compose.yml]
+        state: present
+
+    - name: Flush Apache handlers before ACME validation
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check whether the hostname TLS certificate exists
+      ansible.builtin.stat:
+        path: "/etc/letsencrypt/live/{{ gitea_host }}/fullchain.pem"
+      register: gitea_cert
+
+    - name: Request a Let's Encrypt certificate for the Gitea hostname
+      ansible.builtin.command:
+        cmd: >-
+          certbot certonly --webroot -w /var/www/certbot
+          --domain {{ gitea_host }} --email {{ gitea_admin_email }}
+          --non-interactive --agree-tos
+      when: not gitea_cert.stat.exists
+      changed_when: true
+
+    - name: Install Apache deploy hook for renewed hostname certificate
+      ansible.builtin.copy:
+        dest: /etc/letsencrypt/renewal-hooks/deploy/10-reload-apache
+        content: "#!/bin/sh\nexec /usr/bin/systemctl reload apache2\n"
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Render HTTPS reverse proxy vhost
+      ansible.builtin.template:
+        src: apache-https.conf.j2
+        dest: /etc/apache2/sites-available/gitea-https.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload Apache
+
+    - name: Enable HTTPS vhost
+      ansible.builtin.command: a2ensite gitea-https
+      args:
+        creates: /etc/apache2/sites-enabled/gitea-https.conf
+      notify: Reload Apache
+
+    - name: Check whether the Restic repository is initialized
+      ansible.builtin.command: restic snapshots --latest 1
+      environment: "{{ gitea_restic_environment }}"
+      register: restic_repository_check
+      changed_when: false
+      failed_when: false
+      no_log: true
+      when: gitea_backup_enabled | bool
+
+    - name: Initialize the Restic repository on first deployment
+      ansible.builtin.command: restic init
+      environment: "{{ gitea_restic_environment }}"
+      when:
+        - gitea_backup_enabled | bool
+        - restic_repository_check.rc != 0
+      changed_when: true
+      no_log: true
+
+    - name: Ensure Gitea and PostgreSQL are running
+      community.docker.docker_compose_v2:
+        project_src: "{{ gitea_deploy_dir }}"
+        files: [compose.yml]
+        state: present
+
+    - name: Reload systemd handlers before enabling timer
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable nightly backup timer
+      ansible.builtin.systemd:
+        name: gitea-backup.timer
+        enabled: true
+        state: started
+      when: gitea_backup_enabled | bool
+
+  vars:
+    gitea_restic_environment:
+      RESTIC_REPOSITORY: "s3:s3.amazonaws.com/{{ gitea_backup_bucket }}/{{ gitea_backup_prefix }}"
+      RESTIC_PASSWORD: "{{ vault_restic_password }}"
+      AWS_DEFAULT_REGION: "{{ gitea_backup_region }}"
+      AWS_ACCESS_KEY_ID: "{{ vault_backup_aws_access_key_id }}"
+      AWS_SECRET_ACCESS_KEY: "{{ vault_backup_aws_secret_access_key }}"
+
+  handlers:
+    - name: Reload Apache
+      ansible.builtin.service:
+        name: apache2
+        state: reloaded
+
+    - name: Restart Gitea stack
+      community.docker.docker_compose_v2:
+        project_src: "{{ gitea_deploy_dir }}"
+        files: [compose.yml]
+        state: present
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true

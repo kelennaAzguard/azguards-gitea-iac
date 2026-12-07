@@ -1,0 +1,21 @@
+---
+gitea_host: "git.azguardstech.com"
+gitea_admin_email: kelenna.f@azguardstech.com
+gitea_mailer_from: kelenna.f@azguardstech.com
+gitea_backup_enabled: false
+gitea_deploy_dir: /opt/gitea
+gitea_data_dir: /opt/gitea/data
+gitea_http_port: 3000
+gitea_image: docker.gitea.com/gitea:1.27.3
+gitea_postgres_image: docker.io/library/postgres:16.10
+gitea_postgres_db: gitea
+gitea_postgres_user: gitea
+
+# Existing private AWS S3 bucket in ap-south-1.
+gitea_backup_bucket: CHANGE_ME
+gitea_backup_prefix: gitea
+gitea_backup_region: ap-south-1
+gitea_backup_time_utc: "02:15"
+gitea_backup_keep_daily: 30
+gitea_backup_keep_weekly: 12
+gitea_backup_keep_monthly: 12
