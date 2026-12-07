@@ -1,0 +1,11 @@
+---
+# Copy to ansible/vault.yml, replace the Gitea values, then encrypt with ansible-vault.
+# Backup values are only needed after gitea_backup_enabled is set to true.
+vault_gitea_db_password: CHANGE_ME_LONG_RANDOM
+vault_gitea_secret_key: CHANGE_ME_LONG_RANDOM
+vault_gitea_internal_token: CHANGE_ME_LONG_RANDOM
+
+# Later: dedicated IAM credentials for the backup destination, never SES credentials.
+vault_backup_aws_access_key_id: CHANGE_ME
+vault_backup_aws_secret_access_key: CHANGE_ME
+vault_restic_password: CHANGE_ME_LONG_RANDOM

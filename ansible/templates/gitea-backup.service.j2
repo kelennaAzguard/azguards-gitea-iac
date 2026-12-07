@@ -1,0 +1,15 @@
+[Unit]
+Description=Encrypted Gitea and PostgreSQL off-site backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/gitea-restic.env
+ExecStart=/usr/local/sbin/gitea-backup
+User=root
+Group=root
+UMask=0077
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths={{ gitea_deploy_dir }} /var/lib/gitea-backup /run/lock /root/.cache/restic
